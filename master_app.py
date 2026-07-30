@@ -5,23 +5,433 @@ Single file that integrates EVERYTHING and actually works
 No bullshit, just functional integration
 """
 
-from flask import Flask, request, jsonify, render_template_string, Response
+from flask import Response
 from functools import wraps
-import sqlite3
 import redis
 import time
-import json
-import uuid
-import hashlib
-import hmac
 import requests
 import threading
 import smtplib
 from email.mime.text import MimeText
 from datetime import datetime, timedelta
 from typing import Dict, Optional, Tuple
-import os
 import logging
+from flask import Flask, request, render_template_string, redirect, url_for
+from flask_cors import CORS
+from dotenv import load_dotenv
+from flask import jsonify, abort
+import hmac
+import hashlib
+import json
+import sqlite3
+import uuid
+import os
+from db import SessionLocal, init_db
+from models import Customer
+from prometheus_client import Counter, generate_latest, CONTENT_TYPE_LATEST
+
+app = Flask(__name__)
+DB_PATH = os.getenv('DATABASE_URL', './data/fastping.db').replace('sqlite:///', '')
+ADMIN_SECRET = os.getenv('ADMIN_SECRET', 'changeme')
+
+# --- HTML Template ---
+DASHBOARD_TEMPLATE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>FastPing Admin Dashboard</title>
+    <style>
+        body { font-family: sans-serif; background: #111; color: #ddd; }
+        table { border-collapse: collapse; width: 100%; margin-top: 1em; }
+        th, td { border: 1px solid #444; padding: 8px; text-align: left; }
+        tr:nth-child(even) { background-color: #222; }
+        a { color: #0af; text-decoration: none; }
+    </style>
+</head>
+<body>
+<h1>FastPing Admin Dashboard</h1>
+<p><a href="{{ url_for('admin_dashboard') }}">Refresh</a></p>
+<table>
+    <tr><th>ID</th><th>Email</th><th>API Key</th><th>Plan</th><th>Created</th><th>Actions</th></tr>
+    {% for c in customers %}
+    <tr>
+        <td>{{ c[0] }}</td>
+        <td>{{ c[1] }}</td>
+        <td>{{ c[2] }}</td>
+        <td>{{ c[3] }}</td>
+        <td>{{ c[4] }}</td>
+        <td>
+            {% if c[2] %}
+            <a href="{{ url_for('revoke_key', id=c[0], token=token) }}">Revoke</a>
+            {% else %}
+            <a href="{{ url_for('reinstate_key', id=c[0], token=token) }}">Reinstate</a>
+            {% endif %}
+            |
+            <a href="{{ url_for('upgrade_plan', id=c[0], token=token) }}">Upgrade</a>
+            |
+            <a href="{{ url_for('downgrade_plan', id=c[0], token=token) }}">Downgrade</a>
+            |
+            <a href="{{ url_for('delete_account', id=c[0], token=token) }}" style="color:red">Delete</a>
+        </td>
+    </tr>
+    {% endfor %}
+</table>
+</body>
+</html>
+"""
+
+r = redis.Redis(host=os.getenv('REDIS_HOST', 'localhost'), port=int(os.getenv('REDIS_PORT', 6379)), decode_responses=True)
+
+# --- DB Helpers ---
+def get_db():
+    return sqlite3.connect(DB_PATH)
+
+# --- Simple Token Check ---
+def check_token(token):
+    return token == ADMIN_SECRET
+
+# --- Routes ---
+
+@app.route('/admin')
+def admin_dashboard():
+    token = request.args.get('token')
+    if not check_token(token):
+        return "Unauthorized", 403
+
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT id, email, api_key, plan, created_at FROM customers")
+    customers = c.fetchall()
+    conn.close()
+
+    return render_template_string(DASHBOARD_TEMPLATE, customers=customers, token=token)
+
+@app.route('/admin/revoke/<int:id>')
+def revoke_key(id):
+    token = request.args.get('token')
+    if not check_token(token):
+        return "Unauthorized", 403
+
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("UPDATE customers SET api_key=NULL WHERE id=?", (id,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard', token=token))
+
+@app.route('/admin/reinstate/<int:id>')
+def reinstate_key(id):
+    token = request.args.get('token')
+    if not check_token(token):
+        return "Unauthorized", 403
+
+    new_key = str(uuid.uuid4())
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("UPDATE customers SET api_key=? WHERE id=?", (new_key, id))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard', token=token))
+
+@app.route('/admin/upgrade/<int:id>')
+def upgrade_plan(id):
+    token = request.args.get('token')
+    if not check_token(token):
+        return "Unauthorized", 403
+
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("UPDATE customers SET plan='premium' WHERE id=?", (id,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard', token=token))
+
+@app.route('/admin/downgrade/<int:id>')
+def downgrade_plan(id):
+    token = request.args.get('token')
+    if not check_token(token):
+        return "Unauthorized", 403
+
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("UPDATE customers SET plan='default' WHERE id=?", (id,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard', token=token))
+
+
+@app.route('/webhook/paypal', methods=['POST'])
+def paypal_webhook():
+    signature = request.headers.get('Paypal-Transmission-Sig')
+    payload = request.data
+
+    expected_sig = hmac.new(
+        PAYPAL_WEBHOOK_SECRET.encode(), payload, hashlib.sha256
+    ).hexdigest()
+
+    if signature != expected_sig:
+        print("[WARNING] Webhook signature mismatch!")
+        abort(403)
+
+    event = request.json
+    event_type = event.get('event_type')
+    resource = event.get('resource', {})
+    payer_email = resource.get('payer', {}).get('email_address') or resource.get('subscriber', {}).get('email_address')
+
+    print(f"[INFO] Event: {event_type} | Email: {payer_email}")
+
+    if not payer_email:
+        return jsonify({"status": "ignored - no email"}), 200
+
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+
+def rate_limit(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        customer = getattr(request, 'customer', None)
+        if not customer:
+            return jsonify({"error": "Unauthorized"}), 401
+
+        limit = 10   # default free tier limit
+        window = 60  # seconds
+
+        if customer.plan == "premium":
+            limit = 1000  # or unlimited, tweak as desired
+
+        key = f"rate:{customer.api_key}"
+        current = r.get(key)
+
+        if current and int(current) >= limit:
+            return jsonify({"error": "Rate limit exceeded"}), 429
+
+        if current:
+            r.incr(key)
+        else:
+            r.set(key, 1, ex=window)
+
+        return func(*args, **kwargs)
+    return wrapper
+
+
+REQUEST_COUNT = Counter('fastping_requests_total', 'Total Requests', ['endpoint', 'plan'])
+ERROR_COUNT = Counter('fastping_errors_total', 'Total Errors', ['endpoint', 'error_type'])
+
+    # --- Handle Different Events ---
+    if event_type in ['CHECKOUT.ORDER.APPROVED', 'BILLING.SUBSCRIPTION.CREATED']:
+        api_key = str(uuid.uuid4())
+        c.execute("INSERT OR REPLACE INTO customers (email, api_key, plan, created_at) VALUES (?, ?, ?, ?)",
+                  (payer_email, api_key, "default", datetime.utcnow().isoformat()))
+        conn.commit()
+        print(f"[INFO] Granted access to {payer_email} with API key {api_key}")
+
+    elif event_type == 'PAYMENT.CAPTURE.REFUNDED':
+        c.execute("DELETE FROM customers WHERE email = ?", (payer_email,))
+        conn.commit()
+        print(f"[INFO] Access revoked (refund) for {payer_email}")
+
+    elif event_type == 'BILLING.SUBSCRIPTION.CANCELLED':
+        c.execute("DELETE FROM customers WHERE email = ?", (payer_email,))
+        conn.commit()
+        print(f"[INFO] Access revoked (cancellation) for {payer_email}")
+
+    elif event_type == 'CUSTOMER.CREDIT.ADDED':
+        api_key = str(uuid.uuid4())
+        c.execute("INSERT OR REPLACE INTO customers (email, api_key, plan, created_at) VALUES (?, ?, ?, ?)",
+                  (payer_email, api_key, "credit", datetime.utcnow().isoformat()))
+        conn.commit()
+        print(f"[INFO] Manual credit applied to {payer_email}")
+
+    elif event_type == 'CUSTOMER.DISPUTE.CREATED':
+        c.execute("UPDATE customers SET plan = 'flagged' WHERE email = ?", (payer_email,))
+        conn.commit()
+        print(f"[INFO] Account flagged for dispute: {payer_email}")
+
+    elif event_type == 'CUSTOMER.DISPUTE.RESOLVED':
+        c.execute("UPDATE customers SET plan = 'default' WHERE email = ?", (payer_email,))
+        conn.commit()
+        print(f"[INFO] Dispute resolved, account restored: {payer_email}")
+
+    else:
+        print("[INFO] Event type ignored.")
+
+    conn.close()
+    return jsonify({"status": "processed"}), 200
+app = Flask(__name__)
+
+# Load secrets
+PAYPAL_WEBHOOK_SECRET = os.getenv('PAYPAL_WEBHOOK_SECRET', 'changeme')
+
+def require_api_key(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        api_key = request.headers.get("Authorization")
+        
+        if not api_key:
+            return jsonify({"error": "Missing API key"}), 401
+
+        session = SessionLocal()
+        customer = session.query(Customer).filter_by(api_key=api_key).first()
+        
+        if not customer:
+            session.close()
+            return jsonify({"error": "Invalid API key"}), 403
+
+        request.customer = customer  # Attach customer to request context
+        session.close()
+        return func(*args, **kwargs)
+    
+    return wrapper
+
+# Database helper (adjust for SQLAlchemy if you're using that)
+DB_PATH = os.getenv('DATABASE_URL', './data/fastping.db').replace('sqlite:///', '')
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS customers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT,
+                    api_key TEXT,
+                    plan TEXT,
+                    created_at TEXT
+                )''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+@app.route('/webhook/paypal', methods=['POST'])
+def paypal_webhook():
+    signature = request.headers.get('Paypal-Transmission-Sig')
+    payload = request.data
+
+    # Basic secret validation (expand this for full PayPal signature validation)
+    expected_sig = hmac.new(
+        PAYPAL_WEBHOOK_SECRET.encode(), payload, hashlib.sha256
+    ).hexdigest()
+
+    if signature != expected_sig:
+        print("[WARNING] Webhook signature mismatch!")
+        abort(403)
+
+    event = request.json
+    print(f"[INFO] Webhook received: {json.dumps(event, indent=2)}")
+
+    event_type = event.get('event_type')
+    payer_email = event.get('resource', {}).get('payer', {}).get('email_address')
+
+    if event_type == 'CHECKOUT.ORDER.APPROVED' and payer_email:
+        api_key = str(uuid.uuid4())
+        plan = "default"
+
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("INSERT INTO customers (email, api_key, plan, created_at) VALUES (?, ?, ?, ?)", 
+                  (payer_email, api_key, plan, datetime.utcnow().isoformat()))
+        conn.commit()
+        conn.close()
+
+        print(f"[INFO] Customer {payer_email} added with API key {api_key}")
+        return jsonify({"status": "success", "api_key": api_key}), 200
+
+
+@app.route('/webhook/paypal', methods=['POST'])
+def paypal_webhook():
+    signature = request.headers.get('Paypal-Transmission-Sig')
+    payload = request.data
+
+    expected_sig = hmac.new(
+        PAYPAL_WEBHOOK_SECRET.encode(), payload, hashlib.sha256
+    ).hexdigest()
+
+    if signature != expected_sig:
+        print("[WARNING] Webhook signature mismatch!")
+        abort(403)
+
+    event = request.json
+    event_type = event.get('event_type')
+    resource = event.get('resource', {})
+    payer_email = resource.get('payer', {}).get('email_address') or resource.get('subscriber', {}).get('email_address')
+
+    print(f"[INFO] Event: {event_type} | Email: {payer_email}")
+
+    if not payer_email:
+        return jsonify({"status": "ignored - no email"}), 200
+
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+
+    # --- Handle Different Events ---
+    if event_type in ['CHECKOUT.ORDER.APPROVED', 'BILLING.SUBSCRIPTION.CREATED']:
+        api_key = str(uuid.uuid4())
+        c.execute("INSERT OR REPLACE INTO customers (email, api_key, plan, created_at) VALUES (?, ?, ?, ?)",
+                  (payer_email, api_key, "default", datetime.utcnow().isoformat()))
+        conn.commit()
+        print(f"[INFO] Granted access to {payer_email} with API key {api_key}")
+
+    elif event_type == 'PAYMENT.CAPTURE.REFUNDED':
+        c.execute("DELETE FROM customers WHERE email = ?", (payer_email,))
+        conn.commit()
+        print(f"[INFO] Access revoked (refund) for {payer_email}")
+
+    elif event_type == 'BILLING.SUBSCRIPTION.CANCELLED':
+        c.execute("DELETE FROM customers WHERE email = ?", (payer_email,))
+        conn.commit()
+        print(f"[INFO] Access revoked (cancellation) for {payer_email}")
+
+    elif event_type == 'CUSTOMER.CREDIT.ADDED':
+        api_key = str(uuid.uuid4())
+        c.execute("INSERT OR REPLACE INTO customers (email, api_key, plan, created_at) VALUES (?, ?, ?, ?)",
+                  (payer_email, api_key, "credit", datetime.utcnow().isoformat()))
+        conn.commit()
+        print(f"[INFO] Manual credit applied to {payer_email}")
+
+    elif event_type == 'CUSTOMER.DISPUTE.CREATED':
+        c.execute("UPDATE customers SET plan = 'flagged' WHERE email = ?", (payer_email,))
+        conn.commit()
+        print(f"[INFO] Account flagged for dispute: {payer_email}")
+
+    elif event_type == 'CUSTOMER.DISPUTE.RESOLVED':
+        c.execute("UPDATE customers SET plan = 'default' WHERE email = ?", (payer_email,))
+        conn.commit()
+        print(f"[INFO] Dispute resolved, account restored: {payer_email}")
+
+    else:
+        print("[INFO] Event type ignored.")
+
+    conn.close()
+    return jsonify({"status": "processed"}), 200
+
+
+
+    return jsonify({"status": "ignored"}), 200
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=9876)
+
+@app.route('/api/v1/ping')
+@require_api_key
+@rate_limit
+def ping():
+    email = request.customer.email
+    return jsonify({"message": f"Pong from FastPing.It to {email}!"})
+
+# Load .env file
+load_dotenv()
+
+app = Flask(__name__)
+CORS(app)
+
+# Config from .env
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY')
+redis_host = os.getenv('REDIS_HOST', 'localhost')
+redis_port = int(os.getenv('REDIS_PORT', '6379'))
+paypal_secret = os.getenv('PAYPAL_WEBHOOK_SECRET')
+database_url = os.getenv('DATABASE_URL', 'sqlite:///data/fastping.db')
+
+print(f"[INFO] Redis connecting to {redis_host}:{redis_port}")
+print(f"[INFO] Database URL: {database_url}")
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -46,7 +456,36 @@ def init_master_database():
     """Initialize complete database schema"""
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    
+
+app = Flask(__name__)
+init_db()
+
+@app.route('/api/v1/ping')
+def ping():
+    return jsonify({"message": "pong"})
+
+@app.route('/api/v1/create', methods=['POST'])
+def create_customer():
+    data = request.json
+    email = data.get("email")
+
+    if not email:
+        return jsonify({"error": "Email required"}), 400
+
+    session = SessionLocal()
+    existing = session.query(Customer).filter_by(email=email).first()
+
+    if existing:
+        return jsonify({"error": "Customer exists"}), 409
+
+    api_key = str(uuid.uuid4())
+    new_cust = Customer(email=email, api_key=api_key)
+    session.add(new_cust)
+    session.commit()
+    session.close()
+
+    return jsonify({"api_key": api_key}), 200
+
     # Customers table (main customer data)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS customers (
@@ -126,6 +565,16 @@ def init_master_database():
     conn.commit()
     conn.close()
     logger.info("Database initialized")
+
+@app.route('/api/v1/ping')
+@require_api_key
+def ping():
+    email = request.customer.email
+    return jsonify({"message": f"Pong from FastPing.It to {email}!"})
+
+@app.route('/metrics')
+def metrics():
+    return generate_latest(), 200, {'Content-Type': CONTENT_TYPE_LATEST}
 
 class FastPingCore:
     """Core functionality - customer management, rate limiting, etc."""
@@ -332,11 +781,33 @@ def require_api_key(f):
             customer_info['customer_id'], api_key, request.endpoint,
             request.method, response_time, status_code, status_code < 400
         )
+
+        def require_api_key(func):
+            @wraps(func)
+            def wrapper(*args, **kwargs):
+                api_key = request.headers.get("Authorization")
+                endpoint = request.path
+
+                if not api_key:
+                    ERROR_COUNT.labels(endpoint=endpoint, error_type="missing_key").inc()
+                    return jsonify({"error": "Missing API key"}), 401
+
+                session = SessionLocal()
+                customer = session.query(Customer).filter_by(api_key=api_key).first()
+
+                if not customer:
+                    ERROR_COUNT.labels(endpoint=endpoint, error_type="invalid_key").inc()
+                    session.close()
+                    return jsonify({"error": "Invalid API key"}), 403
+
+                request.customer = customer
+                session.close()
+                return func(*args, **kwargs)
+            return wrapper
         
         return result
     
     return decorated_function
-
 
 print("Script is running...")
 
@@ -495,6 +966,14 @@ if __name__ == '__main__':
         conn.close()
     except Exception as e:
         logger.error(f"Test customer creation failed: {e}")
+
+        @app.route('/api/v1/ping')
+        @require_api_key
+        @rate_limit
+        def ping():
+            plan = request.customer.plan
+            REQUEST_COUNT.labels(endpoint="/api/v1/ping", plan=plan).inc()
+            return jsonify({"message": f"Pong from FastPing.It to {request.customer.email}!"})
     
     logger.info("FastPing.It is ready!")
     logger.info("Admin dashboard: http://localhost:9876/admin/stats")
@@ -532,6 +1011,20 @@ if __name__ == '__main__':
     
     print("=== DEBUG: About to check __name__ ===")
 print(f"=== DEBUG: __name__ = {__name__} ===")
+
+@app.route('/admin/delete/<int:id>')
+def delete_account(id):
+    token = request.args.get('token')
+    if not check_token(token):
+        return "Unauthorized", 403
+
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("DELETE FROM customers WHERE id=?", (id,))
+    conn.commit()
+    conn.close()
+    print(f"[INFO] Account ID {id} deleted by admin.")
+    return redirect(url_for('admin_dashboard', token=token))
 
 if __name__ == '__main__':
     print("=== DEBUG: Inside main block ===")

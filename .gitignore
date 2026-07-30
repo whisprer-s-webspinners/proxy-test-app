@@ -1,3 +1,9 @@
+# for .env - keep dem secretses safe!
+.env
+__pycache__/
+*.pyc
+data/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
